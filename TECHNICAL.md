@@ -50,7 +50,8 @@ TAB records a trip's GPS data on the phone and stores it locally, so that the ro
 
 ```
 app/                              Screens (expo-router: the file path is the route)
-  _layout.tsx                     Root: startup recovery, theme, RecordingProvider, navigation stack
+  _layout.tsx                     Root: startup recovery, startup screen, theme, RecordingProvider,
+                                  navigation stack
   (tabs)/_layout.tsx              Bottom tab bar: Map, Trips, Logs
   (tabs)/index.tsx                Map tab: live map, Record/Stop, live stats, share panel
   (tabs)/trips.tsx                Trips tab: list of saved trips
@@ -75,7 +76,10 @@ src/
   share/ShareClient.ts            SignalR upload client: resume, batches, acknowledgements
   components/TripMap.tsx          The map component used by the Map tab and the trip detail
   components/StatTile.tsx         Small statistic tile
+  components/HeaderTitle.tsx      Screen title with the app version beside it
+  components/StartupScreen.tsx    Startup screen with the app version, continues the native splash
   theme.ts                        Colours, map style URL
+  version.ts                      App version (from the Expo config)
 
 modules/tab-gps/                  Local native module (autolinked from ./modules)
   index.ts                        TypeScript API of the module
@@ -85,6 +89,7 @@ modules/tab-gps/                  Local native module (autolinked from ./modules
 
 plugins/withAndroidCmakeVersion.js  Expo config plugin: pins CMake 3.31.6 (Windows long paths)
 app.json                            App name, package (com.tab.mobile), permissions, plugins
+app.config.js                       Extends app.json with the version and version code (README, Version)
 ```
 
 ### 2.2 Layers
@@ -132,6 +137,10 @@ Each copy starts with a "COPY of … keep in sync" comment. Whenever one of thes
 | **Trip detail** | `app/trip/[id].tsx` | The route coloured by speed relative to this trip, with a grey base line under it. Gaps filled along roads or rails are drawn dashed blue; unfilled gaps dotted grey. Start (green) and end (navy) markers. A speed legend showing this trip's km/h values. A gap status line. Statistic tiles: distance, duration, average, moving average, max speed, GPS samples. Opening it starts gap filling if that is not done yet (§8.3). |
 
 Navigation: `app/_layout.tsx` is a stack containing the tab group `(tabs)` and `trip/[id]`. After **Stop**, the app navigates to the new trip's detail page.
+
+**Header.** Every screen's header uses `HeaderTitle` (set as `headerTitle` in both navigators): the screen's `title` with the app version right beside it. A long title is cut off, the version never is.
+
+**Startup screen** (`src/components/StartupScreen.tsx`). The native splash is static and cannot show the version. It is therefore hidden as soon as a matching JS screen is laid out and its logo is loaded (or 1 s after that screen mounted, if the logo does not load). That screen has the same white background and centred logo, plus the version. It covers the app until it has been visible for 1.5 s and the startup recovery is done (§11.3). The status bar icons are dark on it, light afterwards.
 
 ## 4. Collecting GPS data
 
@@ -612,7 +621,7 @@ The close request runs in the background, so **Stop** never waits for the networ
 | **Battery optimisation** (e.g. Samsung) | It may still kill or throttle the app on long trips. Set TAB's battery usage to *Unrestricted*. |
 | **App swiped away, force-stopped, crashed, or the phone switched off while recording** | Samples up to that moment are already in SQLite. At the next start, `recoverUnfinishedJourneys()` finishes every journey with `ended_at_utc IS NULL`, using its last sample's time as the end and computing the statistics. Journeys without samples are deleted. Gap filling for them runs when they are opened. |
 | **A share left open by a crash** | At start, after recovery, `closeLeftoverShareSessions()` closes every share not confirmed closed. An `open` share is closed as `ended`, a `closing` one as `revoked`. This runs in the background and needs the network; it is retried on later starts until it succeeds. |
-| **Startup order** (`app/_layout.tsx`) | The splash screen stays until `recoverUnfinishedJourneys()` and `refreshOutdatedStats()` have finished, so the trip list is always consistent. |
+| **Startup order** (`app/_layout.tsx`) | The app mounts only when `recoverUnfinishedJourneys()` and `refreshOutdatedStats()` have finished (or failed), so the trip list is always consistent. It mounts underneath the startup screen (§3), without waiting for that screen's minimum time. |
 | **App update with schema changes** | `migrate()` upgrades the database in place (§5.3). Stored statistics are recalculated if their version is outdated (§7.2). |
 
 ### 11.4 Performance notes
@@ -625,6 +634,7 @@ The close request runs in the background, so **Stop** never waits for the networ
 
 | Constant | Value | File |
 | --- | --- | --- |
+| Startup screen: minimum time / native splash fade / logo timeout | 1.5 s / 0.2 s / 1 s | `StartupScreen.tsx` |
 | Location interval | 1000 ms | `RecordingContext.tsx` (`GPS_INTERVAL_MS`) |
 | GNSS fix: satellites used | ≥ 4 | `RecordingContext.tsx` |
 | Satellite status max age | 5 s | `TabGpsModule.kt` |

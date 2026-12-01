@@ -82,6 +82,8 @@ EXPO_PUBLIC_TAB_API_KEY=<TAB_API_KEY from the server's .env>
 | **Trips** | Saved trips. Tap one for its details (route coloured by speed relative to that trip, stats); long-press to delete |
 | **Logs** | Raw GPS fixes as they arrive: position, speed, accuracy, satellites used/in view and provider. Rows shaded red are too inaccurate (> 25 m) and are left out of the route and statistics |
 
+The app version is shown on the startup screen and beside the title of every screen.
+
 ## Development environment (Windows)
 
 1. **Node.js 22 LTS** (≥ 22.13, required by Expo CLI).
@@ -103,13 +105,36 @@ npm run android      # builds the dev client and installs it on the connected ph
 ```
 
 After the first native build, a JS-only change only needs `npx expo start`. The installed TAB dev client reconnects to it.
-Rebuild with `npm run android` whenever you add a native dependency or change `app.json`.
+Rebuild with `npm run android` whenever you add a native dependency or change `app.json` or `app.config.js`.
 
 To test away from the PC, install a standalone release build. It has the JS bundle inside, so it doesn't need Metro:
 
 ```bash
 npx expo run:android --variant release
 ```
+
+## Version
+
+`app.config.js` adds the version to `app.json`:
+
+| | Release build | Local build |
+| --- | --- | --- |
+| Version (`versionName`) | `TAB_VERSION`, e.g. `2026.12.01-35122` | `dev` |
+| `versionCode` | `TAB_VERSION_CODE`, e.g. `109158322` | that of the newest release tag in git, or 1 |
+
+A version is the UTC date and the number of 2-second ticks since UTC midnight (0-43199). The `versionCode` is the number of whole UTC days since 2020-01-01, times 43200, plus the tick, so it always increases.
+Local builds reuse the newest release's code, because Android refuses to install a lower one over it.
+Fetch tags first (`git fetch --tags`) if releases were made on another computer.
+
+`expo run:android` reuses an existing `android/` folder, including its old version. To apply a new version, run prebuild first, with the variables set for both commands:
+
+```bash
+export TAB_VERSION=2026.12.01-35122 TAB_VERSION_CODE=109158322
+npx expo prebuild -p android --no-install --no-clean
+cd android && ./gradlew assembleRelease     # app/build/outputs/apk/release/app-release.apk
+```
+
+Without `--no-clean`, prebuild deletes and recreates `android/`, including earlier build output.
 
 ## Project layout
 
@@ -126,6 +151,8 @@ src/geo/gapFill.ts        filling GPS gaps along roads and rail lines after a tr
 src/geo/spline.ts         drawing the route as a smooth curve
 src/geo/playback.ts       live playback: the moving arrow and route end between fixes
 src/components/           map and UI components
+src/version.ts            app version shown in the app
+app.config.js             app version and version code (extends app.json)
 ```
 
 Each GPS sample is written to SQLite as soon as it arrives. If the app is killed mid-trip, the trip is closed from its saved samples the next time the app starts.

@@ -2,6 +2,7 @@ import { Tabs } from 'expo-router';
 import type { ColorValue } from 'react-native';
 import { SymbolView, type AndroidSymbol } from 'expo-symbols';
 
+import { HeaderTitle } from '@/src/components/HeaderTitle';
 import { colors } from '@/src/theme';
 
 function icon(name: AndroidSymbol) {
@@ -16,6 +17,7 @@ export default function TabLayout() {
       screenOptions={{
         headerStyle: { backgroundColor: colors.primary },
         headerTintColor: colors.onPrimary,
+        headerTitle: (props) => <HeaderTitle {...props} />,
         tabBarActiveTintColor: colors.accent,
         tabBarInactiveTintColor: colors.textMuted,
       }}>
