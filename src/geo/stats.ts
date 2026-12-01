@@ -32,6 +32,7 @@ export const STATS_VERSION = 3;
  * Statistics of a track. Gaps that were filled along the road or rail network count with the
  * path length instead of the straight line between the fixes on either side; stretches recorded
  * before the first or after the last accurate fix (e.g. starting underground) count too.
+ * Pauses (a new sample segment) add neither distance nor time, however far the trip went on.
  */
 export function computeStats(
   samples: GpsSample[],
@@ -46,12 +47,13 @@ export function computeStats(
   let movingSeconds = 0;
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
+    const paused = i > 0 && points[i - 1].sample.segment !== p.sample.segment;
     const filled = i > 0 ? fillLength.get(gapKey(points[i - 1].sample.sequence, p.sample.sequence)) : undefined;
-    const segment = filled ?? p.segmentMeters;
+    const segment = paused ? 0 : (filled ?? p.segmentMeters);
     distance += segment;
     const speedTrusted = p.sample.speedAccuracyMps == null || p.sample.speedAccuracyMps <= MAX_SPEED_ACCURACY_MPS;
     if (speedTrusted) maxSpeed = Math.max(maxSpeed, p.speedMps);
-    if (i > 0) {
+    if (i > 0 && !paused) {
       const seconds = (timeMs(p.sample) - timeMs(points[i - 1].sample)) / 1000;
       // Moving if the fix says so, or if the distance covered since the previous fix says so:
       // after a long gap (tunnel, underground) the speed at its end can be zero.
@@ -62,15 +64,13 @@ export function computeStats(
   // between the coarse position and the first (last) accurate fix. findGaps only reports them
   // when they are clearly longer than the coarse position's uncertainty.
   for (const gap of gaps) {
-    if (!gap.edge) continue;
+    if (!gap.edge || gap.from.sample.segment !== gap.to.sample.segment) continue;
     const filled = fillLength.get(gapKey(gap.from.sample.sequence, gap.to.sample.sequence));
     const straight = haversineMeters(gap.from.latitude, gap.from.longitude, gap.to.latitude, gap.to.longitude);
     distance += filled ?? straight;
     movingSeconds += (timeMs(gap.to.sample) - timeMs(gap.from.sample)) / 1000;
   }
-  const start = samples.length ? timeMs(samples[0]) : 0;
-  const end = endTimeMs ?? (samples.length ? timeMs(samples[samples.length - 1]) : 0);
-  const duration = Math.max(0, (end - start) / 1000);
+  const duration = recordedSeconds(samples, endTimeMs);
   return {
     distanceMeters: distance,
     durationSeconds: duration,
@@ -79,6 +79,20 @@ export function computeStats(
     movingAvgSpeedMps: movingSeconds > 0 ? distance / movingSeconds : 0,
     maxSpeedMps: maxSpeed,
   };
+}
+
+/** Time recorded, pauses left out: the length of every part, the last one up to `endTimeMs`. */
+export function recordedSeconds(samples: GpsSample[], endTimeMs?: number): number {
+  if (samples.length === 0) return 0;
+  let total = 0;
+  let start = timeMs(samples[0]);
+  for (let i = 1; i < samples.length; i++) {
+    if (samples[i].segment === samples[i - 1].segment) continue;
+    total += Math.max(0, timeMs(samples[i - 1]) - start);
+    start = timeMs(samples[i]);
+  }
+  total += Math.max(0, (endTimeMs ?? timeMs(samples[samples.length - 1])) - start);
+  return total / 1000;
 }
 
 export const kmh = (mps: number | null | undefined) => (mps == null ? '–' : (mps * 3.6).toFixed(1));

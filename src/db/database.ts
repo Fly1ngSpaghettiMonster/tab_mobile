@@ -3,6 +3,9 @@ import * as SQLite from 'expo-sqlite';
 import type { GapFill } from '../geo/gapFill';
 import { computeStats, STATS_VERSION, type GpsSample, type JourneyStats } from '../geo/stats';
 
+/** How a trip ended: with Stop, by being paused, or cut off (app closed, crash, empty battery). */
+export type EndReason = 'stopped' | 'paused' | 'interrupted';
+
 export type Journey = JourneyStats & {
   id: number;
   startedAtUtc: string;
@@ -12,14 +15,20 @@ export type Journey = JourneyStats & {
   locationSource: string | null;
   /** True once GPS gaps have been checked against the road and rail network (see gapFill.ts). */
   gapsChecked: boolean;
+  /** Null for a trip being recorded, and for trips from before version 7 of the database. */
+  endReason: EndReason | null;
   sampleCount: number;
 };
 
-/** A live-sharing session on the backend for one journey (see src/share). */
+/**
+ * A journey's session on the backend (see src/share). Id and tokens are made on the phone and kept,
+ * so sharing or uploading the journey again always reaches the same session and link.
+ */
 export type ShareSession = {
   sessionId: string;
   journeyId: number;
   ownerToken: string;
+  /** Share link; the part after # is the viewer token. */
   viewerUrl: string;
   /** Highest sample sequence the server has confirmed; -1 before the first upload. */
   lastAckedSequence: number;
@@ -78,7 +87,7 @@ async function open(): Promise<SQLite.SQLiteDatabase> {
   return database;
 }
 
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 async function migrate(database: SQLite.SQLiteDatabase): Promise<void> {
   const row = await database.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
@@ -136,6 +145,15 @@ async function migrate(database: SQLite.SQLiteDatabase): Promise<void> {
       UPDATE journeys SET gaps_checked = 0;
     `);
   }
+  if (version < 7) {
+    // v7: trips can be paused and resumed, and samples left over when a shared trip ends are
+    // uploaded afterwards.
+    await database.execAsync(`
+      ALTER TABLE gps_samples ADD COLUMN segment INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE journeys ADD COLUMN end_reason TEXT;
+      ALTER TABLE share_sessions ADD COLUMN upload_pending INTEGER NOT NULL DEFAULT 0;
+    `);
+  }
   await database.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
@@ -151,12 +169,14 @@ type JourneyRow = {
   name: string | null;
   location_source: string | null;
   gaps_checked: number;
+  end_reason: EndReason | null;
   sample_count: number;
 };
 
 type SampleRow = {
   journey_id: number;
   sequence: number;
+  segment: number;
   timestamp_utc: string;
   latitude: number;
   longitude: number;
@@ -183,6 +203,7 @@ function toJourney(r: JourneyRow): Journey {
     name: r.name,
     locationSource: r.location_source,
     gapsChecked: r.gaps_checked === 1,
+    endReason: r.end_reason,
     distanceMeters: r.distance_m,
     durationSeconds: r.duration_s,
     avgSpeedMps: r.avg_speed_mps,
@@ -196,6 +217,7 @@ function toSample(r: SampleRow): GpsSample {
   return {
     journeyId: r.journey_id,
     sequence: r.sequence,
+    segment: r.segment,
     timestampUtc: r.timestamp_utc,
     latitude: r.latitude,
     longitude: r.longitude,
@@ -227,8 +249,8 @@ export function insertSample(s: GpsSample): Promise<void> {
     await d.runAsync(
       `INSERT INTO gps_samples
         (journey_id, sequence, timestamp_utc, latitude, longitude, speed_mps, accuracy_m, altitude_m, heading,
-         provider, satellites_used, satellites_in_view, speed_accuracy_mps, bearing_accuracy_deg)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         provider, satellites_used, satellites_in_view, speed_accuracy_mps, bearing_accuracy_deg, segment)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       s.journeyId,
       s.sequence,
       s.timestampUtc,
@@ -243,19 +265,49 @@ export function insertSample(s: GpsSample): Promise<void> {
       s.satellitesInView,
       s.speedAccuracyMps,
       s.bearingAccuracyDeg,
+      s.segment,
     );
   });
 }
 
-export function finishJourney(id: number, endedAtUtc: string, stats: JourneyStats): Promise<void> {
+export function finishJourney(id: number, endedAtUtc: string, stats: JourneyStats, reason: EndReason): Promise<void> {
   return enqueueWrite(async (d) => {
     await d.runAsync(
-      'UPDATE journeys SET ended_at_utc = ? WHERE id = ?',
+      'UPDATE journeys SET ended_at_utc = ?, end_reason = ?, gaps_checked = 0 WHERE id = ?',
       endedAtUtc,
+      reason,
       id,
     );
     await writeStats(d, id, stats);
   });
+}
+
+/** Changes how a finished trip ended, e.g. when a paused trip is stopped. */
+export function setEndReason(id: number, reason: EndReason): Promise<void> {
+  return enqueueWrite(async (d) => {
+    await d.runAsync('UPDATE journeys SET end_reason = ? WHERE id = ?', reason, id);
+  });
+}
+
+/** Opens a finished trip again to record more; returns everything recorded so far. */
+export function reopenJourney(id: number): Promise<GpsSample[]> {
+  // In the write queue, so samples still being saved are included.
+  return enqueueWrite(async (d) => {
+    await d.runAsync('UPDATE journeys SET ended_at_utc = NULL, end_reason = NULL, gaps_checked = 0 WHERE id = ?', id);
+    const rows = await d.getAllAsync<SampleRow>('SELECT * FROM gps_samples WHERE journey_id = ? ORDER BY sequence', id);
+    return rows.map(toSample);
+  });
+}
+
+/** The newest finished trip with samples: the one that can be resumed. */
+export async function getLastJourney(): Promise<Journey | null> {
+  const d = await db();
+  const row = await d.getFirstAsync<JourneyRow>(
+    `${JOURNEY_SELECT} WHERE j.ended_at_utc IS NOT NULL
+       AND EXISTS (SELECT 1 FROM gps_samples s WHERE s.journey_id = j.id)
+     ORDER BY j.started_at_utc DESC LIMIT 1`,
+  );
+  return row ? toJourney(row) : null;
 }
 
 async function writeStats(d: SQLite.SQLiteDatabase, id: number, stats: JourneyStats): Promise<void> {
@@ -320,10 +372,15 @@ export async function getGapFills(journeyId: number): Promise<GapFill[]> {
   }));
 }
 
-/** Replaces a journey's gap fills, updates its statistics and marks its gaps as checked. */
-export function saveGapFills(journeyId: number, fills: GapFill[], stats: JourneyStats): Promise<void> {
+/**
+ * Replaces a journey's gap fills, updates its statistics and marks its gaps as checked. Does nothing
+ * if the trip was resumed since it ended at `endedAtUtc`; its gaps are checked when it ends again.
+ */
+export function saveGapFills(journeyId: number, endedAtUtc: string, fills: GapFill[], stats: JourneyStats): Promise<void> {
   return enqueueWrite(async (d) => {
     await d.withTransactionAsync(async () => {
+      const row = await d.getFirstAsync<{ ended_at_utc: string | null }>('SELECT ended_at_utc FROM journeys WHERE id = ?', journeyId);
+      if (row?.ended_at_utc !== endedAtUtc) return;
       await d.runAsync('DELETE FROM gap_fills WHERE journey_id = ?', journeyId);
       for (const f of fills) {
         await d.runAsync(
@@ -351,10 +408,17 @@ export function deleteJourney(id: number): Promise<void> {
 
 /**
  * Finalizes journeys that were still open when the app was killed,
- * using the samples that had already been saved.
+ * using the samples that had already been saved. They can be resumed.
  */
 export async function recoverUnfinishedJourneys(): Promise<void> {
   const d = await db();
+  // A trip paused before its first fix holds nothing.
+  await enqueueWrite((w) =>
+    w.runAsync(
+      `DELETE FROM journeys WHERE end_reason = 'paused'
+         AND NOT EXISTS (SELECT 1 FROM gps_samples s WHERE s.journey_id = journeys.id)`,
+    ),
+  );
   const open = await d.getAllAsync<{ id: number; started_at_utc: string }>(
     'SELECT id, started_at_utc FROM journeys WHERE ended_at_utc IS NULL',
   );
@@ -365,7 +429,7 @@ export async function recoverUnfinishedJourneys(): Promise<void> {
       continue;
     }
     const endedAt = samples[samples.length - 1].timestampUtc;
-    await finishJourney(j.id, endedAt, computeStats(samples));
+    await finishJourney(j.id, endedAt, computeStats(samples), 'interrupted');
   }
 }
 
@@ -411,7 +475,7 @@ function toShareSession(r: ShareSessionRow): ShareSession {
 export function saveShareSession(s: ShareSession): Promise<void> {
   return enqueueWrite(async (d) => {
     await d.runAsync(
-      `INSERT OR REPLACE INTO share_sessions
+      `INSERT INTO share_sessions
         (session_id, journey_id, owner_token, viewer_url, last_acked_sequence, status, created_at_utc)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       s.sessionId,
@@ -435,6 +499,69 @@ export function setShareStatus(sessionId: string, status: ShareSession['status']
   return enqueueWrite(async (d) => {
     await d.runAsync('UPDATE share_sessions SET status = ? WHERE session_id = ?', status, sessionId);
   });
+}
+
+/** Stores what the server answered about a session, without touching its status. */
+export function updateShareProgress(sessionId: string, viewerUrl: string, lastAckedSequence: number): Promise<void> {
+  return enqueueWrite(async (d) => {
+    await d.runAsync(
+      'UPDATE share_sessions SET viewer_url = ?, last_acked_sequence = ? WHERE session_id = ?',
+      viewerUrl,
+      lastAckedSequence,
+      sessionId,
+    );
+  });
+}
+
+/** Records that the server closed a session, unless the trip was shared again meanwhile. */
+export function markShareClosed(sessionId: string): Promise<void> {
+  return enqueueWrite(async (d) => {
+    await d.runAsync("UPDATE share_sessions SET status = 'closed' WHERE session_id = ? AND status = 'closing'", sessionId);
+  });
+}
+
+/** The session of a journey; the newest one for trips that old app versions shared several times. */
+export async function getShareSession(journeyId: number): Promise<ShareSession | null> {
+  const d = await db();
+  const row = await d.getFirstAsync<ShareSessionRow>(
+    'SELECT * FROM share_sessions WHERE journey_id = ? ORDER BY created_at_utc DESC LIMIT 1',
+    journeyId,
+  );
+  return row ? toShareSession(row) : null;
+}
+
+export function setUploadPending(sessionId: string, pending: boolean): Promise<void> {
+  return enqueueWrite(async (d) => {
+    await d.runAsync('UPDATE share_sessions SET upload_pending = ? WHERE session_id = ?', pending ? 1 : 0, sessionId);
+  });
+}
+
+/** Remembers to upload the rest of a session's journey later, if the server has not confirmed it all. */
+export function markUnsentSamples(sessionId: string): Promise<void> {
+  // In the write queue, so it sees the last samples and confirmations.
+  return enqueueWrite(async (d) => {
+    await d.runAsync(
+      `UPDATE share_sessions SET upload_pending = 1 WHERE session_id = ? AND last_acked_sequence <
+         (SELECT MAX(s.sequence) FROM gps_samples s WHERE s.journey_id = share_sessions.journey_id)`,
+      sessionId,
+    );
+  });
+}
+
+/** Sessions whose finished journey still has samples to upload. */
+export async function listPendingUploads(): Promise<ShareSession[]> {
+  const d = await db();
+  const rows = await d.getAllAsync<ShareSessionRow>(
+    `SELECT sh.* FROM share_sessions sh JOIN journeys j ON j.id = sh.journey_id
+     WHERE sh.upload_pending = 1 AND j.ended_at_utc IS NOT NULL`,
+  );
+  return rows.map(toShareSession);
+}
+
+export async function getShareStatus(sessionId: string): Promise<ShareSession['status'] | null> {
+  const d = await db();
+  const row = await d.getFirstAsync<{ status: ShareSession['status'] }>('SELECT status FROM share_sessions WHERE session_id = ?', sessionId);
+  return row?.status ?? null;
 }
 
 /** Sessions not yet confirmed closed by the server. */

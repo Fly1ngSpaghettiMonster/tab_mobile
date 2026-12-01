@@ -63,9 +63,11 @@ If the phone is offline when a trip ends, the check runs again when the trip is 
 
 While recording, **Share live** on the Map tab creates a private link on the TAB backend (`tab_service`, at `https://tab.aabder.xyz`). **Send link** opens the Android share sheet. From then on, the trip's raw GPS samples are uploaded over SignalR, including the ones recorded before sharing started. Viewers see the same raw data the phone stores; nothing is filtered on upload.
 
-- If the network drops, the upload catches up after reconnecting (the server reports how far it got, and duplicates are ignored).
-- **Stop sharing** makes the link stop working immediately. Recording continues.
-- Stopping the recording also ends the share. A share left open by a crash is closed the next time the app starts.
+- If the network drops, the upload catches up after reconnecting (the server reports how far it got, and duplicates are ignored). This also works with the screen locked.
+- **Stop sharing** makes the link stop working immediately. Recording continues. Sharing the same trip again uses the same session, and the **same link works again**.
+- **Pause** keeps the link alive; viewers see that the trip is paused. Resuming the trip, also after the app was closed, goes on under the same link.
+- Stopping the recording ends the share. Samples that are still unsent are uploaded in the background, or the next time the app is opened.
+- **Upload to server** (hold a trip on the Trips tab) sends a whole saved trip. The server skips what it already has. A trip that was never shared appears in the admin dashboard only. The server refuses samples older than 60 days.
 
 The backend address and API key come from `.env.local` (gitignored). Restart Metro after changing it:
 
@@ -78,8 +80,8 @@ EXPO_PUBLIC_TAB_API_KEY=<TAB_API_KEY from the server's .env>
 
 | Tab | What it does |
 | --- | --- |
-| **Map** | Heading-up map following your position, **Record / Stop** button, current speed, distance, elapsed time, GPS accuracy and satellites |
-| **Trips** | Saved trips. Tap one for its details (route coloured by speed relative to that trip, stats); long-press to delete |
+| **Map** | Heading-up map following your position, **Record / Pause / Resume / Stop**, current speed, distance, elapsed time (pauses left out), GPS accuracy and satellites. **Resume last trip** continues the newest trip, however it ended and wherever you are |
+| **Trips** | Saved trips. Tap one for its details (route coloured by speed relative to that trip, stats); hold it to upload or delete it |
 | **Logs** | Raw GPS fixes as they arrive: position, speed, accuracy, satellites used/in view and provider. Rows shaded red are too inaccurate (> 25 m) and are left out of the route and statistics |
 
 The app version is shown on the startup screen and beside the title of every screen.

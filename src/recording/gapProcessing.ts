@@ -46,7 +46,7 @@ async function run(journeyId: number): Promise<GapResult | null> {
   }
 
   const stats = computeStats(samples, Date.parse(journey.endedAtUtc), fills);
-  await saveGapFills(journeyId, fills, stats);
+  await saveGapFills(journeyId, journey.endedAtUtc, fills, stats);
   return { gaps: gaps.length, fills };
 }
 

@@ -1,6 +1,8 @@
 export type GpsSample = {
   journeyId: number;
   sequence: number;
+  /** Part of the trip: 0 for the first, one more after each pause (or other interruption). */
+  segment: number;
   timestampUtc: string;
   latitude: number;
   longitude: number;
@@ -160,11 +162,13 @@ export class TrackFilter {
     }
 
     let dt = 0;
+    // The trip was paused before this fix: start over, wherever it goes on.
+    const resumed = this.lastRaw != null && this.lastRaw.segment !== sample.segment;
     if (this.lastRaw) {
       dt = (t - this.lastTime) / 1000;
       if (dt <= 0) return null;
       const jump = haversineMeters(this.lastRaw.latitude, this.lastRaw.longitude, sample.latitude, sample.longitude);
-      if (jump / dt > MAX_PLAUSIBLE_SPEED_MPS) return null;
+      if (!resumed && jump / dt > MAX_PLAUSIBLE_SPEED_MPS) return null;
     }
 
     const z = this.toXY(sample.longitude, sample.latitude);
@@ -172,7 +176,7 @@ export class TrackFilter {
     const velocity = velocityMeasurement(sample, speed);
     let predicted: State;
     let predictedCov: Cov;
-    const reset = !this.lastRaw || dt > MAX_PREDICT_SECONDS;
+    const reset = !this.lastRaw || resumed || dt > MAX_PREDICT_SECONDS;
 
     if (reset) {
       this.s = { x: z.x, vx: velocity?.vx ?? 0, y: z.y, vy: velocity?.vy ?? 0 };
@@ -208,7 +212,7 @@ export class TrackFilter {
       longitude,
       speedMps: this.stationary ? 0 : (speed ?? Math.hypot(this.s.vx, this.s.vy)),
       segmentMeters:
-        prev && !this.stationary ? haversineMeters(prev.latitude, prev.longitude, latitude, longitude) : 0,
+        prev && !resumed && !this.stationary ? haversineMeters(prev.latitude, prev.longitude, latitude, longitude) : 0,
       stationary: this.stationary,
     };
     this.last = point;
@@ -272,7 +276,8 @@ export class TrackFilter {
       p.longitude = longitude;
       if (!p.stationary && validSpeed(p.sample.speedMps) == null) p.speedMps = Math.hypot(smoothed[i].vx, smoothed[i].vy);
       const prev = points[i - 1];
-      p.segmentMeters = prev && !p.stationary ? haversineMeters(prev.latitude, prev.longitude, latitude, longitude) : 0;
+      const joined = prev && prev.sample.segment === p.sample.segment;
+      p.segmentMeters = joined && !p.stationary ? haversineMeters(prev.latitude, prev.longitude, latitude, longitude) : 0;
     });
   }
 
@@ -394,7 +399,7 @@ function velocityMeasurement(s: GpsSample, speed: number | null) {
  * Turns raw samples into a clean track:
  * 1. drops inaccurate fixes and implausible jumps,
  * 2. filters positions with a Kalman filter weighted by each fix's accuracy and its Doppler speed,
- * 3. holds the position and adds no distance while standing still,
+ * 3. holds the position and adds no distance while standing still, and none across a pause,
  * 4. with `smooth` (the default), refines every point using the fixes after it as well.
  * The raw samples stay untouched in the database.
  */

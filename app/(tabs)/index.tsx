@@ -1,6 +1,6 @@
-import { useRouter } from 'expo-router';
-import { useEffect, useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, Share, StyleSheet, Text, View } from 'react-native';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, Alert, Pressable, Share, StyleSheet, Text, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { StatTile } from '@/src/components/StatTile';
 import { TripMap } from '@/src/components/TripMap';
@@ -8,28 +8,52 @@ import { formatDuration, km, kmh } from '@/src/geo/stats';
 import { fixSource, useRecording } from '@/src/recording/RecordingContext';
 import type { ShareState } from '@/src/share/ShareClient';
 import { colors } from '@/src/theme';
+import { formatDateTime } from '@/src/time';
 
 export default function MapScreen() {
   const router = useRouter();
   const rec = useRecording();
   const [busy, setBusy] = useState(false);
-  const elapsed = useElapsedSeconds(rec.startedAtMs);
+  const elapsed = rec.elapsedBefore + useElapsedSeconds(rec.partStartedAtMs);
+  const { refreshLastTrip, lastTrip } = rec;
 
-  const onPress = async () => {
+  // A trip may have been deleted on the Trips page.
+  useFocusEffect(
+    useCallback(() => {
+      refreshLastTrip();
+    }, [refreshLastTrip]),
+  );
+
+  const run = async (action: () => Promise<void>) => {
     setBusy(true);
     try {
-      if (rec.isRecording) {
-        const id = await rec.stop();
-        if (id != null) router.push(`/trip/${id}`);
-        else Alert.alert('Nothing recorded', 'No GPS samples were received during this recording.');
-      } else {
-        await rec.start();
-      }
+      await action();
     } catch (e) {
       Alert.alert('Error', String(e));
     } finally {
       setBusy(false);
     }
+  };
+
+  const onStop = () =>
+    run(async () => {
+      const id = await rec.stop();
+      if (id != null) router.push(`/trip/${id}`);
+      else Alert.alert('Nothing recorded', 'No GPS samples were received during this recording.');
+    });
+
+  const onRecord = () => {
+    // A trip that was not ended with Stop probably goes on.
+    if (lastTrip?.endReason !== 'paused' && lastTrip?.endReason !== 'interrupted') return run(rec.start);
+    Alert.alert(
+      'Resume previous trip?',
+      `The trip of ${formatDateTime(lastTrip.startedAtUtc)} was ${lastTrip.endReason === 'paused' ? 'paused' : 'interrupted'}.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Start new', onPress: () => run(rec.start) },
+        { text: 'Resume', onPress: () => run(rec.resume) },
+      ],
+    );
   };
 
   if (rec.permission === 'denied') {
@@ -49,7 +73,7 @@ export default function MapScreen() {
   const gpsInfo = !rec.gpsEnabled
     ? 'Location is turned off in system settings'
     : fix
-      ? `${fixSource(fix.satellitesUsed) === 'gnss' ? 'GPS' : 'Wi-Fi/cell'} ±${fix.accuracy?.toFixed(0) ?? '?'} m · ${sats}${rec.isRecording ? ` · ${rec.samples.length} samples` : ''}`
+      ? `${fixSource(fix.satellitesUsed) === 'gnss' ? 'GPS' : 'Wi-Fi/cell'} ±${fix.accuracy?.toFixed(0) ?? '?'} m · ${sats}${rec.phase !== 'idle' ? ` · ${rec.samples.length} samples` : ''}`
       : `Waiting for GPS fix · ${sats} (go outside if this takes long)`;
 
   return (
@@ -66,17 +90,26 @@ export default function MapScreen() {
           <StatTile compact label="Time" value={formatDuration(elapsed)} />
         </View>
         <Text style={styles.gpsInfo}>{gpsInfo}</Text>
-        <Pressable
-          style={[styles.button, rec.isRecording ? styles.stop : styles.record]}
-          onPress={onPress}
-          disabled={busy}>
-          {busy ? (
-            <ActivityIndicator color={colors.onPrimary} />
-          ) : (
-            <Text style={styles.buttonText}>{rec.isRecording ? 'Stop' : 'Record'}</Text>
-          )}
-        </Pressable>
-        {rec.isRecording && (
+        {rec.phase === 'idle' ? (
+          <>
+            <MainButton label="Record" style={styles.record} onPress={onRecord} busy={busy} />
+            {lastTrip && (
+              <Pressable style={[styles.shareButton, styles.shareStart]} onPress={() => run(rec.resume)} disabled={busy}>
+                <Text style={styles.shareStartText}>Resume last trip · {formatDateTime(lastTrip.startedAtUtc)}</Text>
+              </Pressable>
+            )}
+          </>
+        ) : (
+          <View style={styles.shareRow}>
+            {rec.isRecording ? (
+              <MainButton label="Pause" style={[styles.pause, styles.flex]} onPress={() => run(rec.pause)} busy={busy} />
+            ) : (
+              <MainButton label="Resume" style={[styles.record, styles.flex]} onPress={() => run(rec.resume)} busy={busy} />
+            )}
+            <MainButton label="Stop" style={[styles.stop, styles.flex]} onPress={onStop} busy={busy} />
+          </View>
+        )}
+        {(rec.isRecording || rec.share) && (
           <SharePanel share={rec.share} onStart={rec.startSharing} onStop={rec.stopSharing} />
         )}
       </View>
@@ -84,10 +117,19 @@ export default function MapScreen() {
   );
 }
 
+function MainButton({ label, style, onPress, busy }: { label: string; style: StyleProp<ViewStyle>; onPress: () => void; busy: boolean }) {
+  return (
+    <Pressable style={[styles.button, style]} onPress={onPress} disabled={busy}>
+      {busy ? <ActivityIndicator color={colors.onPrimary} /> : <Text style={styles.buttonText}>{label}</Text>}
+    </Pressable>
+  );
+}
+
 const SHARE_STATUS_TEXT: Record<ShareState['status'], string> = {
   connecting: 'Connecting…',
   live: 'Live',
   reconnecting: 'Offline, reconnecting…',
+  paused: 'Paused (the link keeps working)',
   closed: 'Closed',
 };
 
@@ -117,7 +159,7 @@ function SharePanel({
     Share.share({ message: `Follow my trip live: ${url}` }).catch((e) => console.warn('Share sheet failed', e));
 
   const confirmStop = () =>
-    Alert.alert('Stop sharing?', 'The link stops working for everyone. Recording continues.', [
+    Alert.alert('Stop sharing?', 'The link stops working for everyone until you share this trip again. Recording continues.', [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Stop sharing', style: 'destructive', onPress: () => run(onStop) },
     ]);
@@ -153,6 +195,7 @@ function useElapsedSeconds(startedAtMs: number | null): number {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (startedAtMs == null) return;
+    setNow(Date.now());
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, [startedAtMs]);
@@ -178,6 +221,7 @@ const styles = StyleSheet.create({
   gpsInfo: { color: colors.textMuted, fontSize: 12, textAlign: 'center' },
   button: { borderRadius: 12, paddingVertical: 14, alignItems: 'center', paddingHorizontal: 24 },
   record: { backgroundColor: colors.accent },
+  pause: { backgroundColor: colors.primary },
   stop: { backgroundColor: colors.danger },
   buttonText: { color: colors.onPrimary, fontSize: 18, fontWeight: '700', letterSpacing: 1 },
   shareBox: { gap: 6 },

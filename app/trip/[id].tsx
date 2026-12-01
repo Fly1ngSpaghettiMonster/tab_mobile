@@ -10,6 +10,7 @@ import { speedScale, type SpeedStop } from '@/src/geo/speedColors';
 import { formatDuration, km, kmh, type GpsSample } from '@/src/geo/stats';
 import { processJourneyGaps, type GapResult } from '@/src/recording/gapProcessing';
 import { colors } from '@/src/theme';
+import { formatDate, formatDateTime, formatTime } from '@/src/time';
 
 export default function TripDetailScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -66,11 +67,9 @@ export default function TripDetailScreen() {
     );
   }
 
-  const started = new Date(trip.startedAtUtc);
-
   return (
     <View style={styles.container}>
-      <Stack.Screen options={{ title: trip.name ?? started.toLocaleDateString() }} />
+      <Stack.Screen options={{ title: trip.name ?? formatDate(trip.startedAtUtc) }} />
       <TripMap
         samples={samples}
         colorBySpeed
@@ -82,7 +81,7 @@ export default function TripDetailScreen() {
       <Text style={styles.gapStatus}>{gapStatusText(gapResult)}</Text>
       <ScrollView contentContainerStyle={styles.stats}>
         <Text style={styles.when}>
-          {started.toLocaleString()} → {trip.endedAtUtc ? new Date(trip.endedAtUtc).toLocaleTimeString() : '…'}
+          {formatDateTime(trip.startedAtUtc)} → {trip.endedAtUtc ? endText(trip.startedAtUtc, trip.endedAtUtc) : '…'}
         </Text>
         <View style={styles.grid}>
           <StatTile label="Distance" value={km(trip.distanceMeters)} unit="km" />
@@ -97,6 +96,10 @@ export default function TripDetailScreen() {
     </View>
   );
 }
+
+/** The time, with the date if the trip ended on another day. */
+const endText = (startIso: string, endIso: string) =>
+  formatDate(startIso) === formatDate(endIso) ? formatTime(endIso) : formatDateTime(endIso);
 
 const NO_FILLS: GapFill[] = [];
 const LEGEND_SLICES = 40;

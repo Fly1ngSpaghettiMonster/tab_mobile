@@ -53,13 +53,13 @@ app/                              Screens (expo-router: the file path is the rou
   _layout.tsx                     Root: startup recovery, startup screen, theme, RecordingProvider,
                                   navigation stack
   (tabs)/_layout.tsx              Bottom tab bar: Map, Trips, Logs
-  (tabs)/index.tsx                Map tab: live map, Record/Stop, live stats, share panel
+  (tabs)/index.tsx                Map tab: live map, Record/Pause/Stop, live stats, share panel
   (tabs)/trips.tsx                Trips tab: list of saved trips
   (tabs)/logs.tsx                 Logs tab: raw GPS fixes as they arrive
   trip/[id].tsx                   Trip detail: speed-coloured route, legend, statistics
 
 src/
-  recording/RecordingContext.tsx  App-wide recording state: GPS listener, start/stop, sample
+  recording/RecordingContext.tsx  App-wide recording state: GPS listener, start/pause/stop, sample
                                   storage, live position, log buffer, share control
   recording/gapProcessing.ts      After-trip gap filling job (one at a time per trip)
   db/database.ts                  SQLite schema, migrations, write queue, all queries
@@ -72,7 +72,8 @@ src/
   geo/playback.ts                 Live playback: the car's pose between fixes, slightly in the past
   geo/speedColors.ts              Per-trip speed colour scale
   share/config.ts                 Backend URL and API key (from .env.local)
-  share/api.ts                    REST calls: create / close a share session, leftover cleanup
+  share/api.ts                    REST calls: open / pause / close a session, leftover cleanup
+  share/upload.ts                 Uploads outside a live share: whole trips, leftover samples
   share/ShareClient.ts            SignalR upload client: resume, batches, acknowledgements
   components/TripMap.tsx          The map component used by the Map tab and the trip detail
   components/StatTile.tsx         Small statistic tile
@@ -131,8 +132,8 @@ Each copy starts with a "COPY of … keep in sync" comment. Whenever one of thes
 
 | Screen | File | What it shows and does |
 | --- | --- | --- |
-| **Map** (tab) | `app/(tabs)/index.tsx` | Heading-up map that follows the current position, with a recenter button (◎) after panning. Live route while recording (navy curve, plus dotted grey lines where there is no GPS). Speed, distance and time tiles. GPS status line ("GPS ±4 m" or "Wi-Fi/cell ±30 m", satellites used/in view, sample count). **Record / Stop** button. While recording: **Share live**, then **Send link** / **Stop sharing**, with the sharing status. |
-| **Trips** (tab) | `app/(tabs)/trips.tsx` | Saved trips, newest first, reloaded whenever the tab gets focus. Tap a trip to open it; long-press to delete it (after confirmation). |
+| **Map** (tab) | `app/(tabs)/index.tsx` | Heading-up map that follows the current position, with a recenter button (◎) after panning. Live route while recording (navy curve, plus dotted grey lines where there is no GPS). Speed, distance and time tiles. GPS status line ("GPS ±4 m" or "Wi-Fi/cell ±30 m", satellites used/in view, sample count). **Record**, or **Pause / Resume** and **Stop**; when idle also **Resume last trip** (§5.5). While recording: **Share live**, then **Send link** / **Stop sharing**, with the sharing status. |
+| **Trips** (tab) | `app/(tabs)/trips.tsx` | Saved trips, newest first, reloaded whenever the tab gets focus. Tap a trip to open it; hold it to upload it to the server (§10.6) or delete it. Dates are written like `2026 Dec 01, 07:30 PM` (`src/time.ts`), whatever the phone's locale is. |
 | **Logs** (tab) | `app/(tabs)/logs.tsx` | The last 500 raw fixes, newest first. Columns: time, latitude, longitude, km/h, ±m, satellites used/in view, source (`gnss` = satellite fix, `net` = Wi-Fi/cell, shown in red) and sequence number (#) when recording. Rows worse than ±25 m are shaded: they are left out of the route. The header shows the location request settings. **Clear** empties the list. |
 | **Trip detail** | `app/trip/[id].tsx` | The route coloured by speed relative to this trip, with a grey base line under it. Gaps filled along roads or rails are drawn dashed blue; unfilled gaps dotted grey. Start (green) and end (navy) markers. A speed legend showing this trip's km/h values. A gap status line. Statistic tiles: distance, duration, average, moving average, max speed, GPS samples. Opening it starts gap filling if that is not done yet (§8.3). |
 
@@ -200,7 +201,7 @@ Android stops delivering location to background apps unless they run a foregroun
 - this keeps the process in the foreground state, so the JS `onLocation` listener keeps receiving fixes.
 
 Behaviour:
-- **Start / stop.** The service is started by **Record** and stopped by **Stop**.
+- **Start / stop.** The service is started by **Record** and **Resume**, and stopped by **Pause** and **Stop**.
 - **Notification permission.** On Android 13+ the app asks for `POST_NOTIFICATIONS` first. Without it, recording still works, but the notification is hidden.
 - **Swiping the app away from recent apps.** `onTaskRemoved` stops the service. The JS code that stores samples is gone at that point, so recording ends. The trip is closed on the next launch (§11.3).
 - **Restarts.** `START_NOT_STICKY`: Android does not restart the service by itself.
@@ -214,7 +215,7 @@ Behaviour:
 ```
 GpsFix
  ├─ lastFix, location-enabled flag, bearing (only when moving ≥ 1 m/s)
- ├─ build a GpsSample (raw values + sequence number if recording)
+ ├─ build a GpsSample (raw values + sequence and segment if recording)
  ├─ display filter (TrackFilter.push) → position for the map arrow       (§6.6)
  ├─ log entry → ring buffer of the last 500 fixes (Logs tab)
  └─ if recording:
@@ -230,6 +231,7 @@ GpsFix
   - the coarse fixes recorded underground are available for gap handling (§8).
 - **Fixes received while not recording are not stored.** They only update the map arrow and the Logs tab.
 - **Sequence numbers.** Each recorded sample gets a sequence number: 0, 1, 2, … per trip. `(journey_id, sequence)` is the primary key. The sequence is also the sample's identity in sharing (acknowledgements, de-duplication).
+- **Segment.** The part of the trip: 0 at first, one more after each resume (§5.5). Pauses are derived from it alone, so the phone and the browser agree on them.
 - **Timestamp.** The fix's own time (`Location.time`, UTC), not the time it arrived in JS.
 - **Sent when sharing:** exactly the stored raw samples (§10.3), in the same form, without the journey id.
 
@@ -239,12 +241,12 @@ SQLite file `tab.db` in WAL mode, with foreign keys on. Tables:
 
 | Table | Content |
 | --- | --- |
-| `journeys` | One row per trip: `started_at_utc`, `ended_at_utc` (NULL while recording), stored statistics (`distance_m`, `duration_s`, `avg_speed_mps`, `moving_avg_speed_mps`, `max_speed_mps`), `stats_version`, `gaps_checked`, `location_source` (the request settings, e.g. `fused high-accuracy 1000ms`), `name` |
-| `gps_samples` | Raw samples: `journey_id`, `sequence`, `timestamp_utc`, latitude, longitude, `speed_mps`, `accuracy_m`, `altitude_m`, `heading`, `provider`, `satellites_used`, `satellites_in_view`, `speed_accuracy_mps`, `bearing_accuracy_deg` |
+| `journeys` | One row per trip: `started_at_utc`, `ended_at_utc` (NULL while recording), stored statistics (`distance_m`, `duration_s`, `avg_speed_mps`, `moving_avg_speed_mps`, `max_speed_mps`), `stats_version`, `gaps_checked`, `end_reason` (`stopped`, `paused`, `interrupted`), `location_source` (the request settings, e.g. `fused high-accuracy 1000ms`), `name` |
+| `gps_samples` | Raw samples: `journey_id`, `sequence`, `segment`, `timestamp_utc`, latitude, longitude, `speed_mps`, `accuracy_m`, `altitude_m`, `heading`, `provider`, `satellites_used`, `satellites_in_view`, `speed_accuracy_mps`, `bearing_accuracy_deg` |
 | `gap_fills` | Gap paths found after a trip: `journey_id`, `from_sequence`, `to_sequence`, `path` (JSON `[lon, lat][]`), `length_m`, `tunnel`, `mode` (`road` / `rail`) |
-| `share_sessions` | Live shares: `session_id`, `journey_id`, `owner_token`, `viewer_url`, `last_acked_sequence`, `status` (`open` / `closing` / `closed`), `created_at_utc` |
+| `share_sessions` | The trip's session on the server: `session_id`, `journey_id`, `owner_token`, `viewer_url`, `last_acked_sequence`, `status` (`open` / `closing` / `closed`), `upload_pending`, `created_at_utc`. One per trip; trips shared several times by older versions have more, and the newest is used |
 
-**Migrations.** The schema version is kept in `PRAGMA user_version`, currently 6. `migrate()` applies the missing steps in order:
+**Migrations.** The schema version is kept in `PRAGMA user_version`, currently 7. `migrate()` applies the missing steps in order:
 
 | Version | Change |
 | --- | --- |
@@ -253,10 +255,11 @@ SQLite file `tab.db` in WAL mode, with foreign keys on. Tables:
 | v4 | `stats_version` |
 | v5 | `share_sessions` table |
 | v6 | `gap_fills.mode`, and resets `gaps_checked` so every trip is checked again with the new gap logic |
+| v7 | `gps_samples.segment`, `journeys.end_reason`, `share_sessions.upload_pending` |
 
 **Write queue.** `enqueueWrite()` chains every write onto one promise, so writes never overlap and always run in order. In particular, `finishJourney` runs only after the last `insertSample` of the trip has been written.
 
-**Deleting a trip.** Its samples, gap fills and share rows go too (`ON DELETE CASCADE`).
+**Deleting a trip.** Its samples, gap fills and share rows go too (`ON DELETE CASCADE`). A link that still works is closed.
 
 ### 5.4 Start and stop of a recording
 
@@ -272,6 +275,18 @@ SQLite file `tab.db` in WAL mode, with foreign keys on. Tables:
 3. If no sample was recorded, delete the journey; the screen shows "Nothing recorded".
 4. Otherwise `finishJourney`: set `ended_at_utc` to the time Stop was pressed, and store the statistics.
 5. Start `processJourneyGaps` in the background (§8.3). The trip detail screen opens straight away.
+
+### 5.5 Pause and resume
+
+**Pause** (`pause()`): samples are no longer stored, GPS follows the rules for not recording (§4.2) and the foreground service stops. The trip is saved as a finished one at once, with `end_reason = paused` and its last sample's time as the end, so closing the app or an empty battery loses nothing.
+
+**Resume** (`resume()`): continues the paused trip, or the newest finished one (`getLastJourney`), without any limit on time or distance. `reopenJourney` clears `ended_at_utc` and `gaps_checked` and returns all samples. New samples get the next sequence and the next segment.
+
+- **Stop while paused** only changes `end_reason` to `stopped`.
+- **Record** asks first whether to resume if the newest trip was `paused` or `interrupted` (cut off, §11.3). Otherwise it starts a new trip; **Resume last trip** below it is always available.
+- **Statistics** leave pauses out: no time, no distance and no moving time between two segments (§7.1).
+- **Drawing** treats the jump like any GPS gap (§8): along a road or rail line if one fits, otherwise a dotted line, however long.
+- **Gap filling** that was running when the trip was resumed is discarded (`saveGapFills` compares `ended_at_utc`).
 
 ## 6. Turning raw fixes into a track
 
@@ -376,8 +391,8 @@ The arrow's direction is the last GNSS bearing at a speed of at least 1 m/s. It 
 
 | Value | Definition |
 | --- | --- |
-| Distance | Sum of `segmentMeters` of the smoothed track. A gap that was filled (§8) counts with the path's length instead of the straight line. A stretch without GPS at the start or end counts with its filled path, or its straight line when not filled (only if it passed the edge-gap test, §8.1). |
-| Duration | From the first sample to the end time: the moment **Stop** was pressed, or the last sample for a recovered trip. |
+| Distance | Sum of `segmentMeters` of the smoothed track. A gap that was filled (§8) counts with the path's length instead of the straight line. A stretch without GPS at the start or end counts with its filled path, or its straight line when not filled (only if it passed the edge-gap test, §8.1). Nothing is added between two segments (a pause). |
+| Duration | The length of every part (segment) added up, so pauses are left out. The last part runs to the end time: the moment **Stop** was pressed, or the last sample for a recovered trip. |
 | Average speed | Distance / duration (stops included) |
 | Moving average | Distance / moving time. A step between two points counts as moving if the point's speed is ≥ 1 km/h, or the distance covered over the step implies ≥ 1 km/h. The second condition matters after a long gap, where the speed at its end can be zero. Edge gaps count as moving time. |
 | Max speed | Highest point speed whose reported speed accuracy is at most 3 m/s (or not reported) |
@@ -530,11 +545,17 @@ Fixes arrive about once a second. Moving the arrow to each new fix makes it stop
 
 ### 10.2 Starting a share
 
+**One session per trip.** Session id, owner token and viewer token are made on the phone (`ensureShareSession`, 256-bit random tokens from `expo-crypto`) and stay with the trip. Sharing, pausing, resuming and uploading it all reach the same session, so the admin dashboard shows one journey, and the link never changes.
+
 **Share live** is only available while recording. `startSharing()`:
-1. `POST /api/sessions` with header `X-Api-Key`, body `{ clientTripId, startedAtUtc, locationSource }`. It returns `sessionId`, `ownerToken` (the phone's secret for this session) and `viewerUrl` (the link to share).
-2. If recording stopped or another share started while the request was in flight, the new session is closed immediately.
-3. The session is saved in `share_sessions` with `last_acked_sequence = -1` and status `open`.
+1. Get or make the session, and mark it `open` locally.
+2. `PUT /api/sessions/{id}` with header `X-Api-Key` and body `{ ownerToken, viewerToken, clientTripId, startedAtUtc, locationSource, open: true }`. The server creates the session, or opens it again, and returns the link and the highest sequence it has.
+3. If recording was paused or stopped while the request was in flight, the session is closed again.
 4. A `ShareClient` is created and started.
+
+Resuming a trip whose session is still `open` locally does the same inside `ShareClient`, so it also works offline: the `PUT` is repeated until it succeeds.
+
+Requests that change one session's state run one after another (`inOrder`), so stopping and re-sharing quickly can't overtake each other.
 
 **Send link** opens the Android share sheet with "Follow my trip live: `<viewerUrl>`".
 
@@ -556,7 +577,7 @@ Phone                                         tab_service
 
 - **Source of truth.** The server's acknowledged sequence (`acked`) decides what is still pending. Every recorded sample with `sequence > acked` is pending.
 - **What is sent.** All samples of the trip, from sequence 0. Viewers see the whole trip even when sharing started mid-way. The samples are raw, not filtered (§5.2).
-- **Flush.** `notify()` is called for every new sample and starts a flush. A flush sends batches of up to 200 pending samples, oldest first, until nothing is pending. Only one flush runs at a time; a call during a flush schedules another round.
+- **Flush.** `notify()` is called for every new sample and starts a flush unless one is running. A flush sends batches of up to 200 pending samples, oldest first, until nothing is pending. Samples recorded meanwhile are included.
 - **After each batch:**
   - the new `acked` value is saved to `share_sessions.last_acked_sequence`, for information and the next resume;
   - the status shown on the Map tab is updated: Live, plus "N samples waiting" when more than one is pending.
@@ -568,7 +589,9 @@ Phone                                         tab_service
 | --- | --- |
 | **Stop sharing** (recording continues) | Reason `revoked`: stop the client, then close the session on the server. The link stops working at once. |
 | **Stop** recording | Reason `ended`: first wait up to **3 s** for pending samples to upload (`drain`), then stop the client and close the session. |
-| Server refuses (`session-closed`, `unauthorized`) | The session was closed elsewhere, expired or deleted. The client stops, the share is cleared on the Map tab, and the local status becomes `closed`. |
+| **Pause** | Wait up to 3 s for pending samples, stop the client, then `POST /api/sessions/{id}/pause`. The session stays open. |
+| The session expired or was deleted on the server (`session-closed`, `unauthorized`) | Opened again with `PUT`, under the same link; missing samples are sent again. |
+| Server refuses the `PUT` (400, 401, 409) | The client stops, the share is cleared on the Map tab, and the local status becomes `closed`. |
 
 Closing (`closeAndRecord` in `src/share/api.ts`):
 1. Mark the session `closing` locally.
@@ -577,6 +600,14 @@ Closing (`closeAndRecord` in `src/share/api.ts`):
 4. On failure (offline), it stays `closing` and is retried at the next app start (§11.3).
 
 The close request runs in the background, so **Stop** never waits for the network apart from the 3 s drain.
+
+### 10.5 Samples left over
+
+When a trip ends (reason `ended`) with unconfirmed samples, `upload_pending` is set. `uploadPendingSamples` (`src/share/upload.ts`) later sends everything after the server's last sequence with `POST /api/sessions/{id}/samples`, which also accepts closed sessions. The link stays closed. Not done after **Stop sharing**, which is deliberate.
+
+### 10.6 Uploading a whole trip
+
+**Upload to server** (hold a trip on the Trips tab) runs `uploadTrip`: `PUT` with `open: false`, then all samples in batches of 500. This also repairs trips with samples missing in the middle. A session that did not exist is created closed (`uploaded`), so only the admin dashboard shows it. Trips whose last sample is older than 60 days (the server's retention) are refused before anything is sent.
 
 ## 11. Failure handling and edge cases
 
@@ -602,16 +633,16 @@ The close request runs in the background, so **Stop** never waits for the networ
 | **Recording** | Not affected. Everything is stored locally. |
 | **Map tiles** | Areas not cached by MapLibre show no background map. The route, arrow and recording are not affected. |
 | **Gap filling** | Postponed: the trip shows "GPS gaps not checked yet (no internet)", and the check is retried when the trip is opened again (§8.3). |
-| **Starting a share** | The create request fails after a 10 s timeout, and the error is shown. Recording continues. |
-| **An active share** | Samples keep being stored locally and pile up as pending ("N samples waiting"). After reconnecting, the backlog is uploaded (see below). Viewers stop receiving new samples meanwhile, then get the whole backlog at once. |
+| **Starting a share** | The request fails after a 10 s timeout, and the error is shown. Recording continues. |
+| **An active share** | Samples keep being stored locally and pile up as pending ("N samples waiting"). After reconnecting, the backlog is uploaded (see below), also while the screen is locked. Viewers stop receiving new samples meanwhile, then get the whole backlog at once. |
 | **Closing a share** | Retried at the next app start (§10.4) |
 
-**Reconnection of an active share:**
-1. **Connection drops.** SignalR's automatic reconnect takes over and the status shows "Offline, reconnecting…". It retries after 1, 2, 4, 8 and 16 s, then every 30 s, and never gives up while the trip is shared.
-2. **Reconnected.** The client calls `Resume` again. The server returns the highest sequence it has stored, which becomes the new `acked`. Everything after it is uploaded in batches of 200, then normal streaming continues.
-3. **Never connected, or the connection closed for good.** If the first connection fails, or automatic reconnect ends, the client starts a fresh connection every **5 s** until sharing stops.
-4. **Upload failures in the middle of a batch** are only logged. The reconnect and `Resume` cycle re-sends whatever the server did not acknowledge, and duplicates are ignored, so nothing is lost and nothing is stored twice.
-5. **Network still down when Stop is pressed.** The 3 s drain gives up. The samples not uploaded stay on the phone only, and the close request is retried at the next start.
+**Reconnection of an active share.** React Native stops all JavaScript timers while the screen is locked or the app is in the background. SignalR's automatic reconnect waits on such a timer, so it would only reconnect once the app is opened again. `ShareClient` therefore manages the connection itself, without depending on timers:
+1. **Every GPS fix checks the connection** (`notify` → `tick`) by comparing times. Coming back to the foreground does the same, and so does a 2 s timer while the app is in the foreground.
+2. **Connection lost.** The status shows "Offline, reconnecting…" and a new connection is made after 1, 2, 4, 8, 16, then 30 s, for as long as the trip is shared.
+3. **Dead connection.** If connecting, `Resume` or a batch gets no answer for **20 s**, the connection is abandoned and replaced. Late answers from it are ignored.
+4. **Reconnected.** `Resume` returns the highest sequence the server has stored, which becomes the new `acked`. Everything after it is uploaded in batches of 200, then normal streaming continues. Duplicates are ignored, so nothing is lost and nothing is stored twice.
+5. **Network still down when Stop is pressed.** The 3 s drain gives up, the rest is uploaded later (§10.5), and the close request is retried at the next start.
 
 ### 11.3 App lifecycle
 
@@ -619,8 +650,9 @@ The close request runs in the background, so **Stop** never waits for the networ
 | --- | --- |
 | **Screen locked / app in the background while recording** | Recording continues: the foreground service keeps the process alive. Each sample is stored as it arrives. |
 | **Battery optimisation** (e.g. Samsung) | It may still kill or throttle the app on long trips. Set TAB's battery usage to *Unrestricted*. |
-| **App swiped away, force-stopped, crashed, or the phone switched off while recording** | Samples up to that moment are already in SQLite. At the next start, `recoverUnfinishedJourneys()` finishes every journey with `ended_at_utc IS NULL`, using its last sample's time as the end and computing the statistics. Journeys without samples are deleted. Gap filling for them runs when they are opened. |
-| **A share left open by a crash** | At start, after recovery, `closeLeftoverShareSessions()` closes every share not confirmed closed. An `open` share is closed as `ended`, a `closing` one as `revoked`. This runs in the background and needs the network; it is retried on later starts until it succeeds. |
+| **App swiped away, force-stopped, crashed, or the phone switched off while recording** | Samples up to that moment are already in SQLite. At the next start, `recoverUnfinishedJourneys()` finishes every journey with `ended_at_utc IS NULL` as `interrupted`, using its last sample's time as the end and computing the statistics. Journeys without samples are deleted. The newest one can be resumed (§5.5). Gap filling for them runs when they are opened. |
+| **A share left open by a crash** | At start, after recovery, `closeLeftoverShareSessions()` closes every share not confirmed closed, except that of a paused or interrupted newest trip: it may be resumed, so its link is kept (an interrupted one is shown as paused) until it is resumed, a new trip is started, or the server expires it after 12 h. An `open` share is closed as `ended`, a `closing` one as `revoked`. This runs in the background and needs the network; it is retried on later starts until it succeeds. |
+| **Samples left over when a shared trip ended** | Uploaded over HTTP (§10.5): after the trip, at every start, and whenever the app comes back to the front |
 | **Startup order** (`app/_layout.tsx`) | The app mounts only when `recoverUnfinishedJourneys()` and `refreshOutdatedStats()` have finished (or failed), so the trip list is always consistent. It mounts underneath the startup screen (§3), without waiting for that screen's minimum time. |
 | **App update with schema changes** | `migrate()` upgrades the database in place (§5.3). Stored statistics are recalculated if their version is outdated (§7.2). |
 
@@ -665,8 +697,10 @@ The close request runs in the background, so **Stop** never waits for the networ
 | Camera glide without playback | 900 ms | `TripMap.tsx` |
 | Pan threshold | 12 px, one finger | `TripMap.tsx` |
 | Share batch size | 200 samples | `ShareClient.ts` |
-| Share reconnect delays | 1, 2, 4, 8, 16, then 30 s; fresh start every 5 s | `ShareClient.ts` |
-| Share drain on Stop | 3 s | `RecordingContext.tsx` |
+| Share reconnect delays | 1, 2, 4, 8, 16, then 30 s, checked on every fix and every 2 s in the foreground | `ShareClient.ts` |
+| Share connection considered dead | no answer for 20 s | `ShareClient.ts` |
+| Upload batch size | 500 samples | `share/upload.ts` |
+| Share drain on Stop or Pause | 3 s | `RecordingContext.tsx` |
 | Share REST timeout | 10 s | `share/api.ts` |
 | Statistics version | 3 | `stats.ts` |
-| Database schema version | 6 | `database.ts` |
+| Database schema version | 7 | `database.ts` |

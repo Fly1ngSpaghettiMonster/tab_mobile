@@ -6,9 +6,10 @@ import { StyleSheet, View } from 'react-native';
 
 import { HeaderTitle } from '@/src/components/HeaderTitle';
 import { StartupScreen } from '@/src/components/StartupScreen';
-import { recoverUnfinishedJourneys, refreshOutdatedStats } from '@/src/db/database';
+import { getLastJourney, recoverUnfinishedJourneys, refreshOutdatedStats } from '@/src/db/database';
 import { RecordingProvider } from '@/src/recording/RecordingContext';
 import { closeLeftoverShareSessions } from '@/src/share/api';
+import { uploadPendingSamples } from '@/src/share/upload';
 import { colors } from '@/src/theme';
 
 export { ErrorBoundary } from 'expo-router';
@@ -34,8 +35,13 @@ export default function RootLayout() {
       .catch((e) => console.warn('Recovery failed', e))
       .finally(() => {
         setReady(true);
-        // Share links of trips that ended without a clean stop; done in the background (needs network).
-        closeLeftoverShareSessions().catch((e) => console.warn('Closing leftover shares failed', e));
+        // In the background, as both need network: share links that are no longer needed (the last
+        // trip can be resumed, so its link is kept), and samples left over from shared trips.
+        getLastJourney()
+          .then((last) => closeLeftoverShareSessions(last?.id ?? null))
+          .catch((e) => console.warn('Closing leftover shares failed', e))
+          .then(uploadPendingSamples)
+          .catch((e) => console.warn('Uploading leftover samples failed', e));
       });
   }, []);
 
