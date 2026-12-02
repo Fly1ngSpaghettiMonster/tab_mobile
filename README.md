@@ -14,7 +14,8 @@ For that fallback to work, the phone's *Google Location Accuracy* and *Wi-Fi sca
 The GNSS satellite status is tracked alongside, so every sample stores the satellites used/in view, plus accuracy, speed accuracy and bearing accuracy. In the Logs tab, `gnss` means a satellite fix and `net` a Wi-Fi/cell fix.
 
 While a trip is recording, a foreground service (`RecordingService`) shows a notification and keeps the app running. This way recording continues in the background and with the screen locked.
-Swiping the app away from the recent apps list ends the recording. The trip is closed from its saved samples on the next launch.
+The app asks for precise location and, on Android 13+, for notifications (without that, recording still works but the notification is hidden). It does not need background-location permission.
+Swiping the app away from the recent apps list ends the recording. The trip is closed from its saved samples on the next launch, and can be resumed.
 On some phones (e.g. Samsung), set the app's battery usage to *Unrestricted* for long trips.
 
 Distance, the drawn route and the map arrow come from a filtered track (`src/geo/track.ts`):
@@ -128,12 +129,14 @@ A version is the UTC date and the number of 2-second ticks since UTC midnight (0
 Local builds reuse the newest release's code, because Android refuses to install a lower one over it.
 Fetch tags first (`git fetch --tags`) if releases were made on another computer.
 
-`expo run:android` reuses an existing `android/` folder, including its old version. To apply a new version, run prebuild first, with the variables set for both commands:
+Versioned release APKs are made with `release-apk.sh` in the parent workspace folder (outside this repository). It takes the next version from `version.sh mobile` (which needs a clean working tree and fetches tags), builds the APK as below, tags the commit with the version, pushes the tag, and copies the APK to `releases/tab-<version>.apk`. It does not install it.
+
+`expo run:android` reuses an existing `android/` folder, including its old version. To apply a new version by hand, run prebuild first, with the variables set for both commands:
 
 ```bash
 export TAB_VERSION=2026.12.01-35122 TAB_VERSION_CODE=109158322
 npx expo prebuild -p android --no-install --no-clean
-cd android && ./gradlew assembleRelease     # app/build/outputs/apk/release/app-release.apk
+cd android && NODE_ENV=production ./gradlew assembleRelease     # app/build/outputs/apk/release/app-release.apk
 ```
 
 Without `--no-clean`, prebuild deletes and recreates `android/`, including earlier build output.
@@ -142,7 +145,7 @@ Without `--no-clean`, prebuild deletes and recreates `android/`, including earli
 
 ```
 app/                      expo-router screens (tabs: Map, Trips, Logs; trip/[id] detail)
-src/db/database.ts        SQLite schema and queries (journeys, gps_samples, share_sessions)
+src/db/database.ts        SQLite schema and queries (journeys, gps_samples, gap_fills, share_sessions)
 modules/tab-gps/          native module: fused location, satellite status, recording foreground service
 src/recording/            recording state shared across tabs
 src/share/                live sharing: backend REST calls and the SignalR upload client
@@ -152,9 +155,12 @@ src/geo/gaps.ts           finding GPS gaps, including at the start and end of a 
 src/geo/gapFill.ts        filling GPS gaps along roads and rail lines after a trip
 src/geo/spline.ts         drawing the route as a smooth curve
 src/geo/playback.ts       live playback: the moving arrow and route end between fixes
+src/geo/speedColors.ts    per-trip speed colour scale
 src/components/           map and UI components
+src/time.ts               date formatting, the same whatever the phone's locale
 src/version.ts            app version shown in the app
 app.config.js             app version and version code (extends app.json)
+plugins/                  Expo config plugin pinning CMake 3.31.6
 ```
 
 Each GPS sample is written to SQLite as soon as it arrives. If the app is killed mid-trip, the trip is closed from its saved samples the next time the app starts.

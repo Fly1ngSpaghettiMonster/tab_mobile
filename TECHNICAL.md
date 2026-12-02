@@ -80,10 +80,12 @@ src/
   components/HeaderTitle.tsx      Screen title with the app version beside it
   components/StartupScreen.tsx    Startup screen with the app version, continues the native splash
   theme.ts                        Colours, map style URL
+  time.ts                         Date/time formatting, the same whatever the phone's locale
   version.ts                      App version (from the Expo config)
 
 modules/tab-gps/                  Local native module (autolinked from ./modules)
   index.ts                        TypeScript API of the module
+  android/build.gradle            Native dependencies (play-services-location 21.3.0)
   android/.../TabGpsModule.kt     Fused location updates, GNSS status, settings check
   android/.../RecordingService.kt Foreground service with the "recording" notification
   android/src/main/AndroidManifest.xml  Permissions and the service declaration
@@ -132,10 +134,10 @@ Each copy starts with a "COPY of … keep in sync" comment. Whenever one of thes
 
 | Screen | File | What it shows and does |
 | --- | --- | --- |
-| **Map** (tab) | `app/(tabs)/index.tsx` | Heading-up map that follows the current position, with a recenter button (◎) after panning. Live route while recording (navy curve, plus dotted grey lines where there is no GPS). Speed, distance and time tiles. GPS status line ("GPS ±4 m" or "Wi-Fi/cell ±30 m", satellites used/in view, sample count). **Record**, or **Pause / Resume** and **Stop**; when idle also **Resume last trip** (§5.5). While recording: **Share live**, then **Send link** / **Stop sharing**, with the sharing status. |
-| **Trips** (tab) | `app/(tabs)/trips.tsx` | Saved trips, newest first, reloaded whenever the tab gets focus. Tap a trip to open it; hold it to upload it to the server (§10.6) or delete it. Dates are written like `2026 Dec 01, 07:30 PM` (`src/time.ts`), whatever the phone's locale is. |
+| **Map** (tab) | `app/(tabs)/index.tsx` | Heading-up map that follows the current position, with a recenter button (◎) after panning. Live route while recording (navy curve, plus dotted grey lines where there is no GPS). Speed, distance and time tiles. GPS status line ("GPS ±4 m" or "Wi-Fi/cell ±30 m", satellites used/in view, sample count). **Record**, or **Pause / Resume** and **Stop**; when idle also **Resume last trip** (§5.5). While recording: **Share live**, then **Send link** / **Stop sharing**, with the sharing status (the panel stays visible while a shared trip is paused). Without location permission, a "Grant permission" button replaces the map. |
+| **Trips** (tab) | `app/(tabs)/trips.tsx` | Saved (finished or paused) trips, newest first, reloaded whenever the tab gets focus. Each row shows the date, duration, distance, average and max speed. Tap a trip to open it; hold it to upload it to the server (§10.6) or delete it. The trip that is paused in the running app must be stopped first. Dates are written like `2026 Dec 01, 07:30 PM` (`src/time.ts`), whatever the phone's locale is. |
 | **Logs** (tab) | `app/(tabs)/logs.tsx` | The last 500 raw fixes, newest first. Columns: time, latitude, longitude, km/h, ±m, satellites used/in view, source (`gnss` = satellite fix, `net` = Wi-Fi/cell, shown in red) and sequence number (#) when recording. Rows worse than ±25 m are shaded: they are left out of the route. The header shows the location request settings. **Clear** empties the list. |
-| **Trip detail** | `app/trip/[id].tsx` | The route coloured by speed relative to this trip, with a grey base line under it. Gaps filled along roads or rails are drawn dashed blue; unfilled gaps dotted grey. Start (green) and end (navy) markers. A speed legend showing this trip's km/h values. A gap status line. Statistic tiles: distance, duration, average, moving average, max speed, GPS samples. Opening it starts gap filling if that is not done yet (§8.3). |
+| **Trip detail** | `app/trip/[id].tsx` | The route coloured by speed relative to this trip, with a grey base line under it. Gaps filled along roads or rails are drawn dashed blue; unfilled gaps dotted grey. Start (green) and end (navy) markers. A speed legend showing this trip's km/h values. A gap status line. Start and end time. Statistic tiles: distance, duration, average, moving average, max speed, GPS samples. The recording's location source. Opening it starts gap filling if that is not done yet (§8.3). |
 
 Navigation: `app/_layout.tsx` is a stack containing the tab group `(tabs)` and `trip/[id]`. After **Stop**, the app navigates to the new trip's detail page.
 
@@ -187,8 +189,8 @@ With satellites in view, fused location delivers GNSS fixes. Without satellites 
 
 ### 4.2 When GPS runs (`RecordingContext`)
 
-- **Permission.** On start the app asks for `ACCESS_FINE_LOCATION`. If it is denied, the Map tab shows a "Grant permission" button instead of the map.
-- **Starting.** Once permission is granted, `ensureLocationSettings` runs once (it may show the settings dialog), then `startUpdates(1000)`.
+- **Permission.** On start the app asks for `ACCESS_FINE_LOCATION`. If it is denied, the Map tab shows a "Grant permission" button instead of the map. Background location (`ACCESS_BACKGROUND_LOCATION`) is not requested; the foreground service (§4.3) is enough. Declared permissions: `ACCESS_COARSE_LOCATION`, `ACCESS_FINE_LOCATION` (`app.json`), and `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_LOCATION`, `POST_NOTIFICATIONS` (the module's `AndroidManifest.xml`).
+- **Starting.** Once permission is granted, `ensureLocationSettings` (it may show the settings dialog) and `startUpdates(1000)` are both called, without waiting for each other.
 - **App in the foreground, not recording.** Updates run, so the map shows the current position.
 - **App goes to the background, not recording.** Updates stop, to save battery.
 - **App comes back to the foreground.** Updates restart, and the location switch is read again.
@@ -201,7 +203,7 @@ Android stops delivering location to background apps unless they run a foregroun
 - this keeps the process in the foreground state, so the JS `onLocation` listener keeps receiving fixes.
 
 Behaviour:
-- **Start / stop.** The service is started by **Record** and **Resume**, and stopped by **Pause** and **Stop**.
+- **Start / stop.** The service is started by **Record** and **Resume**, and stopped by **Pause** and **Stop**. Its notification channel is "Trip recording" (low importance).
 - **Notification permission.** On Android 13+ the app asks for `POST_NOTIFICATIONS` first. Without it, recording still works, but the notification is hidden.
 - **Swiping the app away from recent apps.** `onTaskRemoved` stops the service. The JS code that stores samples is gone at that point, so recording ends. The trip is closed on the next launch (§11.3).
 - **Restarts.** `START_NOT_STICKY`: Android does not restart the service by itself.
@@ -241,7 +243,7 @@ SQLite file `tab.db` in WAL mode, with foreign keys on. Tables:
 
 | Table | Content |
 | --- | --- |
-| `journeys` | One row per trip: `started_at_utc`, `ended_at_utc` (NULL while recording), stored statistics (`distance_m`, `duration_s`, `avg_speed_mps`, `moving_avg_speed_mps`, `max_speed_mps`), `stats_version`, `gaps_checked`, `end_reason` (`stopped`, `paused`, `interrupted`), `location_source` (the request settings, e.g. `fused high-accuracy 1000ms`), `name` |
+| `journeys` | One row per trip: `started_at_utc`, `ended_at_utc` (NULL while recording), stored statistics (`distance_m`, `duration_s`, `avg_speed_mps`, `moving_avg_speed_mps`, `max_speed_mps`), `stats_version`, `gaps_checked`, `end_reason` (`stopped`, `paused`, `interrupted`), `location_source` (the request settings, e.g. `fused high-accuracy 1000ms`), `name` (shown instead of the date when set; the app cannot set it yet) |
 | `gps_samples` | Raw samples: `journey_id`, `sequence`, `segment`, `timestamp_utc`, latitude, longitude, `speed_mps`, `accuracy_m`, `altitude_m`, `heading`, `provider`, `satellites_used`, `satellites_in_view`, `speed_accuracy_mps`, `bearing_accuracy_deg` |
 | `gap_fills` | Gap paths found after a trip: `journey_id`, `from_sequence`, `to_sequence`, `path` (JSON `[lon, lat][]`), `length_m`, `tunnel`, `mode` (`road` / `rail`) |
 | `share_sessions` | The trip's session on the server: `session_id`, `journey_id`, `owner_token`, `viewer_url`, `last_acked_sequence`, `status` (`open` / `closing` / `closed`), `upload_pending`, `created_at_utc`. One per trip; trips shared several times by older versions have more, and the newest is used |
@@ -268,19 +270,20 @@ SQLite file `tab.db` in WAL mode, with foreign keys on. Tables:
 2. Create the journey row.
 3. Reset the sequence and the sample buffer.
 4. Start the foreground service.
+5. In the background, close the share links of older trips that can no longer be resumed, and upload their leftover samples (§11.3).
 
 **Stop** (`stop()`):
 1. End sharing, if active. This waits up to 3 s for the last samples to upload.
 2. Stop the foreground service.
 3. If no sample was recorded, delete the journey; the screen shows "Nothing recorded".
-4. Otherwise `finishJourney`: set `ended_at_utc` to the time Stop was pressed, and store the statistics.
-5. Start `processJourneyGaps` in the background (§8.3). The trip detail screen opens straight away.
+4. Otherwise `finishJourney`: set `ended_at_utc` to the time Stop was pressed, and store the statistics. A paused trip is already finished; only its `end_reason` changes (§5.5).
+5. Start `processJourneyGaps` in the background (§8.3) and, once the share is closed, upload any leftover samples (§10.5). The trip detail screen opens straight away.
 
 ### 5.5 Pause and resume
 
 **Pause** (`pause()`): samples are no longer stored, GPS follows the rules for not recording (§4.2) and the foreground service stops. The trip is saved as a finished one at once, with `end_reason = paused` and its last sample's time as the end, so closing the app or an empty battery loses nothing.
 
-**Resume** (`resume()`): continues the paused trip, or the newest finished one (`getLastJourney`), without any limit on time or distance. `reopenJourney` clears `ended_at_utc` and `gaps_checked` and returns all samples. New samples get the next sequence and the next segment.
+**Resume** (`resume()`): continues the paused trip, or the newest finished one (`getLastJourney`), without any limit on time or distance. `reopenJourney` clears `ended_at_utc`, `end_reason` and `gaps_checked` and returns all samples. New samples get the next sequence and the next segment.
 
 - **Stop while paused** only changes `end_reason` to `stopped`.
 - **Record** asks first whether to resume if the newest trip was `paused` or `interrupted` (cut off, §11.3). Otherwise it starts a new trip; **Resume last trip** below it is always available.
@@ -305,7 +308,7 @@ A raw sample is skipped (it stays in the database and in the log) when:
 | Rule | Threshold | Why |
 | --- | --- | --- |
 | Accuracy worse than | 25 m | Wi-Fi/cell fixes are too coarse for a route. They are used for gaps instead (§8). |
-| Implied speed from the previous accepted fix above | 470 km/h | A glitch jumping hundreds of metres in a second. 470 km/h is roughly the top speed of the fastest production cars, so no real trip is cut. |
+| Implied speed from the previous accepted fix above | 470 km/h | A glitch jumping hundreds of metres in a second. 470 km/h is roughly the top speed of the fastest production cars, so no real trip is cut. Not checked across a pause (a new segment), where the trip may go on anywhere. |
 | Timestamp not after the previous accepted fix | dt ≤ 0 | Duplicate or out-of-order fix |
 | Speed outside 0…470 km/h | (the speed only) | The position is still used; the speed counts as missing. |
 
@@ -325,7 +328,7 @@ A raw sample is skipped (it stays in the database and in the log) when:
 
 Using velocity measurements is what keeps the filtered line from lagging behind a fast car, and from cutting corners.
 
-**Restart.** When more than 5 s passed since the previous accepted fix (a tunnel, for example), the filter starts again at the new fix instead of extrapolating the old velocity across the gap. The smoothing pass (§6.4) treats each restart as a new stretch.
+**Restart.** When more than 5 s passed since the previous accepted fix (a tunnel, for example), or the fix starts a new segment (resumed after a pause), the filter starts again at the new fix instead of extrapolating the old velocity across the gap. The smoothing pass (§6.4) treats each restart as a new stretch.
 
 ### 6.3 Standing-still detection
 
@@ -383,7 +386,7 @@ When there is no track to play back, `RecordingContext`'s own `TrackFilter` plac
 - If the fix is accepted, the arrow shows the filtered position. While standing still, the previous position object is kept, so React does not re-render and the camera does not move at all.
 - If the fix is rejected (coarse Wi-Fi/cell), the arrow shows the raw fix with its large accuracy circle.
 
-The arrow's direction is the last GNSS bearing at a speed of at least 1 m/s. It is kept while standing still, because the bearing is meaningless at low speed.
+The arrow's direction is the bearing of the last fix with a speed of at least 1 m/s. It is kept while standing still, because the bearing is meaningless at low speed.
 
 ## 7. Statistics
 
@@ -392,7 +395,7 @@ The arrow's direction is the last GNSS bearing at a speed of at least 1 m/s. It 
 | Value | Definition |
 | --- | --- |
 | Distance | Sum of `segmentMeters` of the smoothed track. A gap that was filled (§8) counts with the path's length instead of the straight line. A stretch without GPS at the start or end counts with its filled path, or its straight line when not filled (only if it passed the edge-gap test, §8.1). Nothing is added between two segments (a pause). |
-| Duration | The length of every part (segment) added up, so pauses are left out. The last part runs to the end time: the moment **Stop** was pressed, or the last sample for a recovered trip. |
+| Duration | The length of every part (segment) added up, so pauses are left out. The last part runs to the end time: the moment **Stop** was pressed, or the last sample for a paused or recovered trip. |
 | Average speed | Distance / duration (stops included) |
 | Moving average | Distance / moving time. A step between two points counts as moving if the point's speed is ≥ 1 km/h, or the distance covered over the step implies ≥ 1 km/h. The second condition matters after a long gap, where the speed at its end can be zero. Edge gaps count as moving time. |
 | Max speed | Highest point speed whose reported speed accuracy is at most 3 m/s (or not reported) |
@@ -444,7 +447,7 @@ This runs on the phone and needs no server of its own. It only downloads the sam
 3. **Graph.** Vertices closer than 0.1 m are merged; vertices repeat across tile borders. Loose line ends are joined to a line within 8 m, because tile clipping leaves small breaks. A 50 m grid speeds up nearest-segment search.
 4. **Snapping.** Each gap end is snapped onto the nearest segment within its snap distance (§8.1). For rail this is at least 150 m, because station exits can be far from the track.
 5. **Shortest path.** Dijkstra with a binary heap. The tunnel length along the path is recorded too.
-6. **Corridor.** The search starts with a 400 m strip. If that finds no connection, it is retried with a strip of 15% of the gap length, because long tunnels can curve far from the straight line.
+6. **Corridor.** The search starts with a 400 m strip. If that finds no connection (or nothing to snap to), it is retried with a strip of max(400 m, 15% of the gap length), because long tunnels can curve far from the straight line. A path that was found but fails step 7 is not retried.
 7. **Plausibility.** A path is accepted only if all of these hold:
    - it is at most max(2.5 × the straight line, the straight line + 500 m) long,
    - it implies no more than 470 km/h over the gap's duration,
@@ -535,7 +538,7 @@ Fixes arrive about once a second. Moving the arrow to each new fix makes it stop
   - while a finger is down, the camera is not moved;
   - one finger moving more than 12 px is a pan: it stops following and shows the recenter button ◎;
   - anything else (tap, pinch, double-tap zoom) keeps following and recenters when the fingers are lifted.
-- **Map style.** OpenFreeMap Positron (light and low-detail). Compass, rotation gestures and tilt are off in live mode.
+- **Map style.** OpenFreeMap Positron (`https://tiles.openfreemap.org/styles/positron`, light and low-detail). The compass, the MapLibre logo and tilt gestures are off in both modes; rotation gestures are off in live mode only, where the app controls the rotation.
 
 ## 10. Live sharing
 
@@ -650,8 +653,8 @@ When a trip ends (reason `ended`) with unconfirmed samples, `upload_pending` is 
 | --- | --- |
 | **Screen locked / app in the background while recording** | Recording continues: the foreground service keeps the process alive. Each sample is stored as it arrives. |
 | **Battery optimisation** (e.g. Samsung) | It may still kill or throttle the app on long trips. Set TAB's battery usage to *Unrestricted*. |
-| **App swiped away, force-stopped, crashed, or the phone switched off while recording** | Samples up to that moment are already in SQLite. At the next start, `recoverUnfinishedJourneys()` finishes every journey with `ended_at_utc IS NULL` as `interrupted`, using its last sample's time as the end and computing the statistics. Journeys without samples are deleted. The newest one can be resumed (§5.5). Gap filling for them runs when they are opened. |
-| **A share left open by a crash** | At start, after recovery, `closeLeftoverShareSessions()` closes every share not confirmed closed, except that of a paused or interrupted newest trip: it may be resumed, so its link is kept (an interrupted one is shown as paused) until it is resumed, a new trip is started, or the server expires it after 12 h. An `open` share is closed as `ended`, a `closing` one as `revoked`. This runs in the background and needs the network; it is retried on later starts until it succeeds. |
+| **App swiped away, force-stopped, crashed, or the phone switched off while recording** | Samples up to that moment are already in SQLite. At the next start, `recoverUnfinishedJourneys()` finishes every journey with `ended_at_utc IS NULL` as `interrupted`, using its last sample's time as the end and computing the statistics. Journeys without samples are deleted, and so are paused trips without samples. The newest one can be resumed (§5.5). Gap filling for them runs when they are opened. |
+| **A share left open by a crash** | At start, after recovery, `closeLeftoverShareSessions()` closes every share not confirmed closed, except that of a paused or interrupted newest trip: it may be resumed, so its link is kept (an interrupted one is shown as paused) until it is resumed, a new trip is started, or the server expires it after 12 h without uploads. An `open` share is closed as `ended`, a `closing` one as `revoked`. This runs in the background and needs the network; it is retried on later starts until it succeeds. |
 | **Samples left over when a shared trip ended** | Uploaded over HTTP (§10.5): after the trip, at every start, and whenever the app comes back to the front |
 | **Startup order** (`app/_layout.tsx`) | The app mounts only when `recoverUnfinishedJourneys()` and `refreshOutdatedStats()` have finished (or failed), so the trip list is always consistent. It mounts underneath the startup screen (§3), without waiting for that screen's minimum time. |
 | **App update with schema changes** | `migrate()` upgrades the database in place (§5.3). Stored statistics are recalculated if their version is outdated (§7.2). |
@@ -683,7 +686,7 @@ When a trip ends (reason `ended`) with unconfirmed samples, `upload_pending` is 
 | Edge anchor window / max accuracy | 15 s / 1000 m | `gaps.ts` |
 | Dotted line: max fix accuracy | 300 m | `gaps.ts` |
 | Snap distance: accurate end / anchor / rail minimum | 40 m / clamp(σ, 40, 300) m / 150 m | `gaps.ts`, `gapFill.ts` |
-| Corridor: narrow / wide | 400 m / 15% of the gap length | `gapFill.ts` |
+| Corridor: narrow / wide | 400 m / max(400 m, 15% of the gap length) | `gapFill.ts` |
 | Max tiles per gap | 60 | `gapFill.ts` |
 | Detour limit | max(2.5×, +500 m) | `gapFill.ts` |
 | Coarse fix agreement | 70% within max(1.5·acc, 150 m) | `gapFill.ts` |
